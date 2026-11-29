@@ -272,6 +272,8 @@ class App:
 
     def _scroll_by(self, pixels: float) -> None:
         """Smooth-scroll the page by ``pixels`` (accumulates while animating)."""
+        self.root.update_idletasks()
+        self._sync_scroll()  # never trust a stale scroll region
         sr = str(self.canvas.cget("scrollregion")).split()
         total = float(sr[3]) if len(sr) == 4 else 0.0
         view = float(self.canvas.winfo_height())
