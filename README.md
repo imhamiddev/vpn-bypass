@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/latest"><img alt="دانلود" src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F_%D8%AF%D8%A7%D9%86%D9%84%D9%88%D8%AF_%D8%A2%D8%AE%D8%B1%DB%8C%D9%86_%D9%86%D8%B3%D8%AE%D9%87-18181b?style=for-the-badge&logo=windows&logoColor=white"></a>
+  <a href="../../releases/latest"><img alt="Download latest release" src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F_Download_latest_release-18181b?style=for-the-badge&logo=windows&logoColor=white"></a>
 </p>
 
 <p align="center">
@@ -12,7 +12,7 @@
   <img alt="Build" src="https://img.shields.io/github/actions/workflow/status/imhamiddev/vpn-bypass/release.yml?style=flat-square">
   <img alt="Windows" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?style=flat-square&logo=windows&logoColor=white">
   <img alt="Python" src="https://img.shields.io/badge/Python-3.9%2B-3776AB?style=flat-square&logo=python&logoColor=white">
-  <img alt="Admin" src="https://img.shields.io/badge/%D8%A8%D8%AF%D9%88%D9%86_%D9%86%DB%8C%D8%A7%D8%B2_%D8%A8%D9%87_Admin-22c55e?style=flat-square">
+  <img alt="No admin required" src="https://img.shields.io/badge/No_admin_required-22c55e?style=flat-square">
   <img alt="License" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square">
 </p>
 
