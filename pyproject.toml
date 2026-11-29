@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "account-record-cleaner"
-version = "1.2.0"
+version = "1.0.0"
 description = "Backs up and removes the local 'expired account' record stored by the Windscribe Windows client."
 readme = "README.md"
 requires-python = ">=3.9"

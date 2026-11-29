@@ -7,7 +7,9 @@ and every widget can be re-coloured live with ``Style.set_theme``.
 
 from __future__ import annotations
 
+import os
 import sys
+import time
 import tkinter as tk
 from tkinter import font as tkfont
 from typing import Callable, Dict, List, Optional, Tuple
@@ -28,6 +30,8 @@ class Style:
     def __init__(self, root: tk.Misc, theme: Theme) -> None:
         self.root = root
         self.theme = theme
+        # ARC_NO_ANIM=1 turns every animation into an instant jump (tests, accessibility)
+        self.animations = not os.environ.get("ARC_NO_ANIM")
         try:
             self.scale = max(1.0, float(root.winfo_fpixels("1i")) / 96.0)
         except tk.TclError:
@@ -69,6 +73,46 @@ class Style:
         """Keep ``widget.configure(option=theme.role, ...)`` in sync with the theme."""
         self._tracked.append((widget, roles))
         widget.configure(**{opt: self.color(role) for opt, role in roles.items()})
+
+    def tween(self, owner: tk.Misc, key: str, start: float, end: float, ms: int,
+              step: Callable[[float], None], done: Optional[Callable[[], None]] = None) -> None:
+        """Ease-out animation of a number from ``start`` to ``end``.
+
+        A newer tween with the same ``key`` on the same ``owner`` replaces the
+        running one. Safe if the widget is destroyed mid-way.
+        """
+        jobs: Dict[str, str] = owner.__dict__.setdefault("_tweens", {})
+        old = jobs.pop(key, None)
+        if old is not None:
+            try:
+                owner.after_cancel(old)
+            except tk.TclError:
+                pass
+        if not self.animations or ms <= 0 or start == end:
+            try:
+                step(end)
+            except tk.TclError:
+                return
+            if done:
+                done()
+            return
+        t0 = time.monotonic()
+
+        def tick() -> None:
+            p = min(1.0, (time.monotonic() - t0) * 1000.0 / ms)
+            ease = 1.0 - (1.0 - p) ** 3
+            try:
+                step(start + (end - start) * ease)
+                if p < 1.0:
+                    jobs[key] = owner.after(16, tick)
+                else:
+                    jobs.pop(key, None)
+                    if done:
+                        done()
+            except tk.TclError:
+                jobs.pop(key, None)
+
+        tick()
 
     def track_custom(self, widget: object) -> None:
         self._custom.append(widget)
@@ -137,7 +181,11 @@ class _Canvas(tk.Canvas):
 
 
 class Button(_Canvas):
-    """variant: ``primary`` (filled), ``secondary`` (outline) or ``ghost``."""
+    """variant: ``primary`` (filled), ``secondary`` (outline) or ``ghost``.
+
+    Micro-interactions: colour fades on hover/press, the label dips 1px while
+    pressed, and enabling/disabling cross-fades.
+    """
 
     def __init__(self, parent: tk.Misc, style: Style, text: str,
                  command: Callable[[], None], variant: str = "secondary",
@@ -152,6 +200,8 @@ class Button(_Canvas):
         self.command = command
         self.variant = variant
         self._hover = self._pressed = self._focus = False
+        self._hv = self._pv = 0.0  # animated hover / press progress
+        self._ev = 1.0  # animated "enabled" progress
         self._enabled = True
         self._fit()
         self.bind("<Enter>", lambda e: self._set(hover=True))
@@ -172,20 +222,29 @@ class Button(_Canvas):
         self._text = text
         self._fit()
 
+    def _anim(self, attr: str, target: float, ms: int) -> None:
+        def step(v: float) -> None:
+            setattr(self, attr, v)
+            self.redraw()
+
+        self.style.tween(self, attr, getattr(self, attr), target, ms, step)
+
     def set_enabled(self, enabled: bool) -> None:
         self._enabled = enabled
         self.configure(cursor="hand2" if enabled else "arrow",
                        takefocus=1 if enabled else 0)
-        self.redraw()
+        self._anim("_ev", 1.0 if enabled else 0.0, 180)
 
     def _set(self, **state: bool) -> None:
         if "hover" in state:
             self._hover = state["hover"]
+            self._anim("_hv", 1.0 if self._hover else 0.0, 140)
         if "pressed" in state:
             self._pressed = state["pressed"]
+            self._anim("_pv", 1.0 if self._pressed else 0.0, 70 if self._pressed else 160)
         if "focus" in state:
             self._focus = state["focus"]
-        self.redraw()
+            self.redraw()
 
     def _release(self, event: tk.Event) -> None:
         was = self._pressed
@@ -216,21 +275,20 @@ class Button(_Canvas):
         else:
             fill, border, fg = surface, t.border, t.foreground
             hover, press = t.muted, mix(t.muted, t.border, 0.6)
-        if self._enabled:
-            if self._pressed:
-                fill = press
-            elif self._hover:
-                fill = hover
-            if self.variant == "primary" and (self._hover or self._pressed):
-                border = fill
-        else:
-            fill, border, fg = (mix(c, surface, 0.55) for c in (fill, border, fg))
+        hv, pv = (self._hv, self._pv) if self._enabled else (0.0, 0.0)
+        fill = mix(mix(fill, hover, hv), press, pv)
+        if self.variant == "primary":
+            border = fill
+        fade = 0.55 * (1.0 - self._ev)  # 0 when enabled, 0.55 when disabled
+        if fade > 0:
+            fill, border, fg = (mix(c, surface, fade) for c in (fill, border, fg))
         if self._focus and self._enabled:
             _round_rect(self, 0, 0, w, h, r + m, fill=t.ring)
             _round_rect(self, 1, 1, w - 1, h - 1, r + m - 1, fill=surface)
         _round_rect(self, m, m, w - m, h - m, r, fill=border)
         _round_rect(self, m + 1, m + 1, w - m - 1, h - m - 1, r - 1, fill=fill)
-        self.create_text(w / 2, h / 2, text=self._text, font=self._font, fill=fg)
+        self.create_text(w / 2, h / 2 + pv * self.style.px(1), text=self._text,
+                         font=self._font, fill=fg)
 
 
 class Switch(_Canvas):
@@ -244,6 +302,7 @@ class Switch(_Canvas):
                          takefocus=1, cursor="hand2")
         self.variable = variable
         self._focus = False
+        self._pos = 1.0 if variable.get() else 0.0  # animated thumb position
         self.bind("<ButtonRelease-1>", lambda e: self.toggle())
         self.bind("<Key-space>", lambda e: self.toggle())
         self.bind("<Key-Return>", lambda e: self.toggle())
@@ -253,8 +312,12 @@ class Switch(_Canvas):
         self.redraw()
 
     def _safe_redraw(self) -> None:
-        try:
+        def step(v: float) -> None:
+            self._pos = v
             self.redraw()
+
+        try:
+            self.style.tween(self, "pos", self._pos, 1.0 if self.variable.get() else 0.0, 180, step)
         except tk.TclError:
             pass
 
@@ -271,15 +334,15 @@ class Switch(_Canvas):
         w, h = self._size()
         m = self._m
         surface = self.style.color(self.surface)
-        on = bool(self.variable.get())
+        pos = self._pos
         if self._focus:
             _round_rect(self, 0, 0, w, h, h / 2, fill=t.ring)
             _round_rect(self, 1, 1, w - 1, h - 1, h / 2, fill=surface)
-        track = t.primary if on else t.input
+        track = mix(t.input, t.primary, pos)
         _round_rect(self, m, m, w - m, h - m, (h - 2 * m) / 2, fill=track)
         d = h - 2 * m - 4
-        x = (w - m - 2 - d) if on else (m + 2)
-        thumb = t.primary_foreground if on else t.background
+        x = (m + 2) + ((w - m - 2 - d) - (m + 2)) * pos
+        thumb = mix(t.background, t.primary_foreground, pos)
         self.create_oval(x, m + 2, x + d, m + 2 + d, fill=thumb, outline=thumb)
 
 
@@ -314,13 +377,33 @@ class Badge(_Canvas):
                  variant: str = "secondary", surface: str = "card") -> None:
         super().__init__(parent, style, 10, style.px(24), surface)
         self._text, self.variant = text, variant
+        self._k = 1.0  # colour cross-fade progress
+        self._from = self._colors(variant)
         self._fit()
 
+    def _colors(self, variant: str) -> Tuple[str, str, str]:
+        t = self.style.theme
+        surface = self.style.color(self.surface)
+        if variant == "default":
+            return t.primary, t.primary, t.primary_foreground
+        if variant == "outline":
+            return surface, t.border, t.foreground
+        return t.muted, t.muted, t.foreground
+
     def set(self, text: str, variant: Optional[str] = None) -> None:
+        changed = bool(variant) and variant != self.variant
+        if changed:
+            self._from = self._colors(self.variant)
         self._text = text
         if variant:
             self.variant = variant
         self._fit()
+        if changed:
+            def step(v: float) -> None:
+                self._k = v
+                self.redraw()
+
+            self.style.tween(self, "k", 0.0, 1.0, 240, step)
 
     def _fit(self) -> None:
         w = self.style.font_small.measure(self._text) + 2 * self.style.px(10)
@@ -331,13 +414,9 @@ class Badge(_Canvas):
         t = self.style.theme
         self.delete("all")
         w, h = self._size()
-        surface = self.style.color(self.surface)
-        if self.variant == "default":
-            fill, border, fg = t.primary, t.primary, t.primary_foreground
-        elif self.variant == "outline":
-            fill, border, fg = surface, t.border, t.foreground
-        else:
-            fill, border, fg = t.muted, t.muted, t.foreground
+        fill, border, fg = self._colors(self.variant)
+        if self._k < 1.0:
+            fill, border, fg = (mix(a, b, self._k) for a, b in zip(self._from, (fill, border, fg)))
         _round_rect(self, 0, 0, w, h, h / 2, fill=border)
         _round_rect(self, 1, 1, w - 1, h - 1, h / 2 - 1, fill=fill)
         self.create_text(w / 2, h / 2, text=self._text, font=self.style.font_small, fill=fg)
@@ -349,21 +428,33 @@ class Progress(_Canvas):
     def __init__(self, parent: tk.Misc, style: Style, surface: str = "background") -> None:
         super().__init__(parent, style, 10, style.px(4), surface)
         self._pos = 0.0
+        self._alpha = 0.0  # fades in on start, out on stop
         self._job: Optional[str] = None
         self.bind("<Configure>", lambda e: self.redraw())
+
+    def _fade(self, target: float, done: Optional[Callable[[], None]] = None) -> None:
+        def step(v: float) -> None:
+            self._alpha = v
+            self.redraw()
+
+        self.style.tween(self, "alpha", self._alpha, target, 200, step, done)
 
     def start(self) -> None:
         if self._job is None:
             self._tick()
+        self._fade(1.0)
 
     def stop(self) -> None:
-        if self._job is not None:
-            try:
-                self.after_cancel(self._job)
-            except tk.TclError:
-                pass
-            self._job = None
-        self.redraw()
+        def finish() -> None:
+            if self._job is not None:
+                try:
+                    self.after_cancel(self._job)
+                except tk.TclError:
+                    pass
+                self._job = None
+            self.redraw()
+
+        self._fade(0.0, finish)
 
     def _tick(self) -> None:
         self._pos = (self._pos + 0.018) % 1.3
@@ -377,12 +468,14 @@ class Progress(_Canvas):
         if w <= 1:
             return
         if self._job is not None:  # idle = invisible, only the spacing remains
-            _round_rect(self, 0, 0, w, h, h / 2, fill=t.muted)
+            surface = self.style.color(self.surface)
+            al = self._alpha
+            _round_rect(self, 0, 0, w, h, h / 2, fill=mix(surface, t.muted, al))
             seg = w * 0.3
             x1 = self._pos * w - seg
             a, b = max(0.0, x1), min(float(w), x1 + seg)
             if b - a > 1:
-                _round_rect(self, a, 0, b, h, h / 2, fill=t.primary)
+                _round_rect(self, a, 0, b, h, h / 2, fill=mix(surface, t.primary, al))
 
 
 class Card(tk.Frame):
@@ -415,6 +508,48 @@ class Card(tk.Frame):
             pass
 
 
+class Reveal:
+    """Wipes ``child`` in/out of ``slot`` by animating the slot's height."""
+
+    def __init__(self, style: Style, slot: tk.Frame, child: tk.Widget, pad_top: int = 0) -> None:
+        self.style, self.slot, self.child, self.pad = style, slot, child, pad_top
+        self.visible = False
+
+    def show(self) -> None:
+        if self.visible:
+            return
+        self.visible = True
+        self.child.pack(fill="x", pady=(self.pad, 0))
+        self.child.update_idletasks()
+        target = self.child.winfo_reqheight() + self.pad
+        self.slot.pack_propagate(False)
+        self.slot.configure(height=1)
+
+        def step(v: float) -> None:
+            self.slot.configure(height=max(1, int(v)))
+
+        self.style.tween(self.slot, "reveal", 1, target, 220, step,
+                         lambda: self.slot.pack_propagate(True))
+
+    def hide(self) -> None:
+        if not self.visible:
+            return
+        self.visible = False
+        cur = max(1, self.slot.winfo_height())
+        self.slot.pack_propagate(False)
+        self.slot.configure(height=cur)
+
+        def done() -> None:
+            self.child.pack_forget()
+            self.slot.pack_propagate(True)
+            self.slot.configure(height=0)
+
+        def step(v: float) -> None:
+            self.slot.configure(height=max(1, int(v)))
+
+        self.style.tween(self.slot, "reveal", cur, 1, 180, step, done)
+
+
 class Separator(tk.Frame):
     def __init__(self, parent: tk.Misc, style: Style) -> None:
         super().__init__(parent, height=1, bd=0, highlightthickness=0)
@@ -430,11 +565,21 @@ class Scrollbar(_Canvas):
         self.target = target
         self._first, self._last = 0.0, 1.0
         self._grab: Optional[float] = None
+        self._hv = 0.0
         self.bind("<Configure>", lambda e: self.redraw())
+        self.bind("<Enter>", lambda e: self._hover(1.0))
+        self.bind("<Leave>", lambda e: self._hover(0.0))
         self.bind("<ButtonPress-1>", self._press)
         self.bind("<B1-Motion>", self._drag)
         self.bind("<ButtonRelease-1>", lambda e: setattr(self, "_grab", None))
         target.configure(yscrollcommand=self.set)
+
+    def _hover(self, target: float) -> None:
+        def step(v: float) -> None:
+            self._hv = v
+            self.redraw()
+
+        self.style.tween(self, "hv", self._hv, target, 140, step)
 
     def set(self, first: str, last: str) -> None:
         self._first, self._last = float(first), float(last)
@@ -466,7 +611,10 @@ class Scrollbar(_Canvas):
         w = int(self.cget("width"))
         y1, y2 = self._thumb()
         t = self.style.theme
-        _round_rect(self, w / 2 - 2, y1, w / 2 + 2, y2, 2, fill=mix(t.border, t.muted_foreground, 0.5))
+        base = mix(t.border, t.muted_foreground, 0.5)
+        grow = 1.0 + self._hv  # thumb widens on hover
+        _round_rect(self, w / 2 - 2 * grow, y1, w / 2 + 2 * grow, y2, 2 * grow,
+                    fill=mix(base, t.muted_foreground, 0.6 * self._hv))
 
 
 # ----------------------------------------------------------------------------
@@ -485,6 +633,18 @@ def set_titlebar_dark(window: tk.Misc, dark: bool) -> None:
                 hwnd, attr, ctypes.byref(value), ctypes.sizeof(value)
             )
     except Exception:  # cosmetic only
+        pass
+
+
+def fade_in(style: Style, window: tk.Misc, ms: int = 220) -> None:
+    """Window opacity 0 -> 1 (no-op where the platform lacks ``-alpha``)."""
+    def step(v: float) -> None:
+        window.attributes("-alpha", v)  # type: ignore[attr-defined]
+
+    try:
+        window.attributes("-alpha", 0.0)  # type: ignore[attr-defined]
+        style.tween(window, "fade", 0.0, 1.0, ms, step)
+    except tk.TclError:
         pass
 
 
@@ -532,8 +692,13 @@ def confirm(
     x = parent.winfo_rootx() + (parent.winfo_width() - dlg.winfo_reqwidth()) // 2
     y = parent.winfo_rooty() + (parent.winfo_height() - dlg.winfo_reqheight()) // 3
     dlg.geometry(f"+{max(0, x)}+{max(0, y)}")
+    try:
+        dlg.attributes("-alpha", 0.0)
+    except tk.TclError:
+        pass
     dlg.deiconify()
     ok_btn.focus_set()
+    fade_in(style, dlg, 160)
     try:
         dlg.grab_set()
     except tk.TclError:  # window not viewable yet on some platforms

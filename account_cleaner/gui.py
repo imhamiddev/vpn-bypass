@@ -25,8 +25,8 @@ from .processes import ClientProcess
 from . import updater
 from .theme import DARK, LIGHT, Theme, format_log_line, system_prefers_dark
 from .ui import (
-    Badge, Button, Card, Progress, Scrollbar, Separator, Style, ToggleRow,
-    confirm, set_titlebar_dark,
+    Badge, Button, Card, Progress, Reveal, Scrollbar, Separator, Style, ToggleRow,
+    confirm, fade_in, mix, set_titlebar_dark,
 )
 
 APP_TITLE = "Account Record Cleaner"
@@ -55,6 +55,9 @@ class App:
         self.backup_var = tk.BooleanVar(value=True)
         self.dry_var = tk.BooleanVar(value=False)
         self.release: Optional[updater.Release] = None
+        self._scroll_goal = 0.0
+        self._scrolling = False
+        self._fade_n = 0
         self._ready_exe: Optional[Any] = None
 
         root.title(f"{APP_TITLE} {__version__}")
@@ -138,6 +141,7 @@ class App:
         self.update_text.pack(anchor="w")
         self.b_update = Button(urow, st, "Update now", self.on_update, "primary", "card", small=True)
         self.b_update.pack(side="right")
+        self.update_reveal = Reveal(st, self.update_slot, self.update_card, st.px(14))
 
         # status card ---------------------------------------------------
         status = Card(page, st)
@@ -195,6 +199,7 @@ class App:
         self.slot = self._frame(page)
         self.slot.pack(fill="x")
         self.alert = Card(self.slot, st)
+        self.alert_reveal = Reveal(st, self.slot, self.alert, st.px(10))
         ab = self.alert.body
         self.alert_title = self._label(ab, "", st.font_bold, bg="card")
         self.alert_title.pack(anchor="w", padx=st.px(14), pady=(st.px(10), 0))
@@ -265,27 +270,54 @@ class App:
         self.canvas.itemconfigure(self._win, width=cw, height=height)
         self.canvas.configure(scrollregion=(0, 0, cw, height))
 
-    def _wheel(self, event: Any) -> None:
-        target = self.root.winfo_containing(event.x_root, event.y_root)
-        if target is None or target.winfo_toplevel() is not self.root:
-            return  # a dialog is on top
-        if target is self.text:
-            return  # the log scrolls itself
-        if self.canvas.yview() == (0.0, 1.0):
+    def _scroll_by(self, pixels: float) -> None:
+        """Smooth-scroll the page by ``pixels`` (accumulates while animating)."""
+        sr = str(self.canvas.cget("scrollregion")).split()
+        total = float(sr[3]) if len(sr) == 4 else 0.0
+        view = float(self.canvas.winfo_height())
+        if total <= view + 1:
             return  # everything fits
+        cur = self.canvas.yview()[0] * total
+        base = self._scroll_goal if self._scrolling else cur
+        goal = min(total - view, max(0.0, base + pixels))
+        self._scroll_goal, self._scrolling = goal, True
+
+        def done() -> None:
+            self._scrolling = False
+
+        self.style.tween(self.canvas, "scroll", cur, goal, 170,
+                         lambda v: self.canvas.yview_moveto(v / total), done)
+
+    def _wheel(self, event: Any) -> None:
+        if self.root.grab_current() is not None:
+            return  # a modal dialog is open
         delta = getattr(event, "delta", 0)
-        if delta:
-            steps = int(-delta / 120) or (-1 if delta > 0 else 1)
+        if delta:  # Windows: multiples of 120 (fractions on precision touchpads); macOS: small ints
+            units = -float(delta) if sys.platform == "darwin" else -delta / 120.0
         else:  # X11: Button-4 / Button-5
-            steps = -1 if event.num == 4 else 1
-        self.canvas.yview_scroll(steps * 2, "units")
+            units = -1.0 if event.num == 4 else 1.0
+        try:
+            target = self.root.winfo_containing(event.x_root, event.y_root)
+        except (KeyError, tk.TclError):
+            target = None
+        if target is self.text:  # the log scrolls itself, until it hits an end
+            first, last = self.text.yview()
+            if (units < 0 and first > 0.0) or (units > 0 and last < 1.0):
+                self.text.yview_scroll(int(units * 3) or (-1 if units < 0 else 1), "units")
+                return
+        self._scroll_by(units * self.style.px(56))
 
     def _bind_keys(self) -> None:
         self.root.bind_all("<MouseWheel>", self._wheel)
         self.root.bind_all("<Button-4>", self._wheel)
         self.root.bind_all("<Button-5>", self._wheel)
-        self.root.bind("<Prior>", lambda e: self.canvas.yview_scroll(-1, "pages"))
-        self.root.bind("<Next>", lambda e: self.canvas.yview_scroll(1, "pages"))
+        page = lambda: self.canvas.winfo_height() * 0.9  # noqa: E731
+        self.root.bind("<Prior>", lambda e: self._scroll_by(-page()))
+        self.root.bind("<Next>", lambda e: self._scroll_by(page()))
+        self.root.bind("<Up>", lambda e: self._scroll_by(-self.style.px(56)))
+        self.root.bind("<Down>", lambda e: self._scroll_by(self.style.px(56)))
+        self.root.bind("<Home>", lambda e: self._scroll_by(-1e6))
+        self.root.bind("<End>", lambda e: self._scroll_by(1e6))
         self.root.bind("<F5>", lambda e: self.refresh_status())
         self.root.bind("<Control-r>", lambda e: self.refresh_status())
         self.root.bind("<Control-t>", lambda e: self.toggle_theme())
@@ -303,9 +335,28 @@ class App:
     # --- log / status ----------------------------------------------------
     def append(self, level: str, message: str) -> None:
         self.text.configure(state="normal")
+        start = self.text.index("end-1c")
         self.text.insert("end", format_log_line(level, message) + "\n", level)
         self.text.see("end")
         self.text.configure(state="disabled")
+        if level != "error":  # new lines fade in from the background colour
+            self._fade_line(start, level)
+
+    def _fade_line(self, start: str, level: str) -> None:
+        t = self.style.theme
+        final = t.muted_foreground if level == "info" else t.foreground
+        self._fade_n += 1
+        tag = f"fade{self._fade_n}"
+        self.text.tag_add(tag, start, "end-1c")
+        self.text.tag_raise(tag)
+
+        def step(v: float) -> None:
+            self.text.tag_configure(tag, foreground=mix(t.card, final, v))
+
+        def done() -> None:
+            self.text.tag_delete(tag)
+
+        self.style.tween(self.text, tag, 0.0, 1.0, 320, step, done)
 
     def clear_log(self) -> None:
         self.text.configure(state="normal")
@@ -321,8 +372,7 @@ class App:
         glyph = {"ok": "✓", "error": "✕", "warn": "!"}.get(level, "·")
         self.alert_title.configure(text=f"{glyph}  {title}")
         self.alert_text.configure(text=text)
-        if not self.alert.winfo_ismapped():
-            self.alert.pack(fill="x", pady=(self.style.px(10), 0))
+        self.alert_reveal.show()
         self._alert_gen = getattr(self, "_alert_gen", 0) + 1
         gen = self._alert_gen
         if level == "ok":  # success banners fade away; problems stay until the next run
@@ -330,7 +380,7 @@ class App:
 
     def _hide_alert(self, gen: int) -> None:
         if gen == getattr(self, "_alert_gen", 0):
-            self.alert.pack_forget()
+            self.alert_reveal.hide()
 
     def refresh_status(self) -> None:
         def probe() -> None:
@@ -393,7 +443,7 @@ class App:
         if self.busy:
             return
         self.busy = True
-        self.alert.pack_forget()
+        self.alert_reveal.hide()
         for b in self.buttons:
             b.set_enabled(False)
         self.progress.start()
@@ -478,7 +528,7 @@ class App:
         self.append("ok", f"New version available: v{release.version}")
         self.update_title.configure(text=f"Update available — v{release.version}")
         self.update_text.configure(text=f"You have v{__version__}. Download and install the new version.")
-        self.update_card.pack(fill="x", pady=(self.style.px(14), 0))
+        self.update_reveal.show()
 
     def on_update(self) -> None:
         release = self.release
@@ -575,7 +625,8 @@ def main() -> int:
 
     _enable_dpi_awareness()
     root = tk.Tk()
-    App(root, backend)
+    app = App(root, backend)
+    fade_in(app.style, root)
     root.mainloop()
     return 0
 

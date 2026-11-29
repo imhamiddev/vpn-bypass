@@ -1,3 +1,6 @@
+import os
+
+os.environ.setdefault("ARC_NO_ANIM", "1")  # instant, deterministic UI in tests
 import json
 from pathlib import Path
 
