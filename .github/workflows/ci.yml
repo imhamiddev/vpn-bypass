@@ -23,7 +23,15 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e ".[dev]"
       - name: Unit tests
-        run: python -m pytest -q
+        shell: bash
+        run: |
+          rc=0
+          python -m pytest -q -rf --tb=short > pytest.out 2>&1 || rc=$?
+          cat pytest.out
+          if [ "$rc" != "0" ]; then
+            grep -E "^(FAILED|E  )" pytest.out | head -15 | while read -r l; do echo "::error::${l}"; done
+            exit $rc
+          fi
       - name: Real-registry integration test
         if: runner.os == 'Windows'
         env:
