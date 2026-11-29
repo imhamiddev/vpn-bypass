@@ -140,3 +140,98 @@ def test_update_check_failure_is_only_logged(root, record):
     app._apply_update(None, "Could not check for updates: offline")
     assert app.release is None
     assert "offline" in app.text.get("1.0", "end")
+
+
+def _pump(root, n=10):
+    for _ in range(n):
+        root.update()
+        time.sleep(0.01)
+
+
+def _settle(root, app, timeout=3.0):
+    """Pump until scroll region and window size stop changing (the OS applies geometry late)."""
+    last, stable, end = None, 0, time.time() + timeout
+    while app.canvas.winfo_height() > 420 and time.time() < end:  # geometry not applied yet
+        _pump(root, 2)
+    while stable < 8 and time.time() < end:
+        _pump(root, 2)
+        now = (app.canvas.cget("scrollregion"), app.canvas.winfo_height())
+        stable = stable + 1 if now == last else 0
+        last = now
+
+
+def test_mouse_wheel_scrolls_the_page(root, record):
+    app, _ = _app(root, record)
+    root.geometry("560x300+0+0")
+    root.deiconify()
+    _pump(root, 20)
+    assert app.canvas.yview()[0] == 0.0
+    event = type("E", (), {"delta": -120, "num": 0, "x_root": 0, "y_root": 0})()
+    app._wheel(event)
+    _pump(root)
+    assert app.canvas.yview()[0] > 0.0
+    up = type("E", (), {"delta": 120, "num": 0, "x_root": 0, "y_root": 0})()
+    for _ in range(5):
+        app._wheel(up)
+    _pump(root)
+    assert app.canvas.yview()[0] == 0.0
+
+
+def test_wheel_over_log_falls_through_to_the_page(root, record):
+    app, _ = _app(root, record)
+    root.geometry("560x300+0+0")
+    root.deiconify()
+    _pump(root, 20)
+    x, y = app.text.winfo_rootx() + 2, app.text.winfo_rooty() + 2
+    app.canvas.yview_moveto(1.0)
+    _pump(root)
+    # the log is short, so it can't scroll: the page must take the wheel
+    before = app.canvas.yview()[0]
+    ev = type("E", (), {"delta": 120, "num": 0, "x_root": x, "y_root": y})()
+    app._wheel(ev)
+    _pump(root)
+    assert app.canvas.yview()[0] < before
+
+
+def test_keyboard_scrolling(root, record):
+    app, _ = _app(root, record)
+    root.geometry("560x300+0+0")
+    root.deiconify()
+    _settle(root, app)
+    app._scroll_by(1e6)
+    _pump(root)
+    info = (app.canvas.cget("scrollregion"), app.canvas.winfo_height(), app.canvas.yview(),
+            app._scroll_goal, app._scrolling, app.shell.winfo_reqheight(), root.geometry())
+    assert app.canvas.yview()[1] == pytest.approx(1.0, abs=0.01), info
+    app._scroll_by(-1e6)
+    _pump(root)
+    assert app.canvas.yview()[0] == 0.0
+
+
+def test_alert_wipes_in_and_out(root, record):
+    app, _ = _app(root, record)
+    root.deiconify()
+    app.show_alert("ok", "Done", "text")
+    _pump(root)
+    assert app.alert.winfo_ismapped()
+    app._hide_alert(app._alert_gen)
+    _pump(root)
+    assert not app.alert.winfo_ismapped()
+
+
+def test_animations_really_animate(root, record):
+    app, _ = _app(root, record)
+    app.style.animations = True
+    sw = app.dry_var  # toggled through its Switch
+    switch = [w for w in app.shell.winfo_children()][0]  # noqa: F841 (layout smoke)
+    btn = app.b_clean
+    btn._set(hover=True)
+    assert 0.0 <= btn._hv < 1.0  # mid-flight right after the event
+    end = time.time() + 1
+    while btn._hv < 1.0 and time.time() < end:
+        root.update()
+        time.sleep(0.01)
+    assert btn._hv == 1.0
+    app.style.animations = False
+    btn._set(hover=False)
+    assert btn._hv == 0.0  # instant when animations are off
