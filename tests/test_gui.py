@@ -149,11 +149,11 @@ def _pump(root, n=10):
 
 
 def _settle(root, app, timeout=3.0):
-    """Pump until the scroll region stops changing (layout can finish late)."""
+    """Pump until scroll region and window size stop changing (the OS applies geometry late)."""
     last, stable, end = None, 0, time.time() + timeout
     while stable < 8 and time.time() < end:
         _pump(root, 2)
-        now = app.canvas.cget("scrollregion")
+        now = (app.canvas.cget("scrollregion"), app.canvas.winfo_height())
         stable = stable + 1 if now == last else 0
         last = now
 
