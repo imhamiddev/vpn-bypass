@@ -36,7 +36,8 @@ def _wait(root, app, timeout=5.0):
 
 def _app(root, record, **kw):
     backend = FakeBackend(record)
-    app = gui.App(root, backend, kw.pop("client", FakeClient()), LIGHT, poll=False)
+    app = gui.App(root, backend, kw.pop("client", FakeClient()), LIGHT, poll=False,
+                  check_updates=False)
     return app, backend
 
 
@@ -121,3 +122,21 @@ def test_theme_toggle_recolors_widgets(root, record):
     assert app.theme_btn._text == "Light"
     app.toggle_theme()
     assert app.text.cget("bg") == LIGHT.card
+
+
+def test_update_banner_appears_for_newer_release(root, record):
+    from account_cleaner import updater
+
+    app, _ = _app(root, record)
+    assert not app.update_card.winfo_ismapped()
+    app._apply_update(updater.Release("99.0.0", "http://x/a.exe", None), None)
+    root.update()
+    assert app.release.version == "99.0.0"
+    assert "99.0.0" in app.update_title.cget("text")
+
+
+def test_update_check_failure_is_only_logged(root, record):
+    app, _ = _app(root, record)
+    app._apply_update(None, "Could not check for updates: offline")
+    assert app.release is None
+    assert "offline" in app.text.get("1.0", "end")

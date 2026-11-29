@@ -12,6 +12,8 @@ import queue
 import sys
 import threading
 import tkinter as tk
+import webbrowser
+from pathlib import Path
 from typing import Any, Callable, Optional, Tuple
 
 from . import __version__
@@ -20,6 +22,7 @@ from .backups import default_backup_dir
 from .constants import KEY_FULL
 from .core import clean, restore
 from .processes import ClientProcess
+from . import updater
 from .theme import DARK, LIGHT, Theme, format_log_line, system_prefers_dark
 from .ui import (
     Badge, Button, Card, Progress, Scrollbar, Separator, Style, ToggleRow,
@@ -38,6 +41,7 @@ class App:
         client: Optional[Any] = None,
         theme: Optional[Theme] = None,
         poll: bool = True,
+        check_updates: bool = True,
     ) -> None:
         self.root = root
         self.backend = backend
@@ -50,8 +54,11 @@ class App:
         self.kill_var = tk.BooleanVar(value=True)
         self.backup_var = tk.BooleanVar(value=True)
         self.dry_var = tk.BooleanVar(value=False)
+        self.release: Optional[updater.Release] = None
+        self._ready_exe: Optional[Any] = None
 
         root.title(f"{APP_TITLE} {__version__}")
+        set_window_icon(root)
         root.geometry(f"{st.px(640)}x{st.px(740)}")
         root.minsize(st.px(520), st.px(360))
         st.track(root, bg="background")
@@ -62,6 +69,8 @@ class App:
         self.dry_var.trace_add("write", lambda *a: self._update_primary())
         self.refresh_status()
         root.after(100, self._pump)
+        if check_updates:
+            self.check_for_update()
         if poll:
             root.after(POLL_MS, self._poll)
 
@@ -114,6 +123,22 @@ class App:
             side="right", padx=(0, st.px(4)), pady=st.px(3)
         )
 
+        # update banner (hidden until a newer release is found) ----------
+        self.update_slot = self._frame(page)
+        self.update_slot.pack(fill="x")
+        self.update_card = Card(self.update_slot, st)
+        ub = self.update_card.body
+        urow = self._frame(ub, "card")
+        urow.pack(fill="x", padx=st.px(14), pady=st.px(10))
+        utext = self._frame(urow, "card")
+        utext.pack(side="left", fill="x", expand=True)
+        self.update_title = self._label(utext, "", st.font_bold, bg="card")
+        self.update_title.pack(anchor="w")
+        self.update_text = self._label(utext, "", st.font_small, "muted_foreground", "card")
+        self.update_text.pack(anchor="w")
+        self.b_update = Button(urow, st, "Update now", self.on_update, "primary", "card", small=True)
+        self.b_update.pack(side="right")
+
         # status card ---------------------------------------------------
         status = Card(page, st)
         status.pack(fill="x", pady=(gap + st.px(4), 0))
@@ -159,9 +184,9 @@ class App:
         self.b_clean = Button(actions, st, "Clear account record", self.on_clean, "primary")
         self.b_restore = Button(actions, st, "Restore latest backup", self.on_restore, "secondary")
         self.b_open = Button(actions, st, "Open backups folder", self.on_open, "ghost")
-        self.buttons = [self.b_clean, self.b_restore, self.b_open]
-        for b in self.buttons:
+        for b in (self.b_clean, self.b_restore, self.b_open):
             b.pack(side="left", padx=(0, st.px(6)))
+        self.buttons = [self.b_clean, self.b_restore, self.b_open, self.b_update]
 
         self.progress = Progress(page, st)
         self.progress.pack(fill="x", pady=(st.px(10), 0))
@@ -354,6 +379,8 @@ class App:
                     self._apply_status(*args)
                 elif kind == "done":
                     self._finish(*args)
+                elif kind == "update":
+                    self._apply_update(*args)
         except queue.Empty:
             pass
         self.root.after(100, self._pump)
@@ -386,6 +413,9 @@ class App:
         self.progress.stop()
         for b in self.buttons:
             b.set_enabled(True)
+        if code == 0 and self._ready_exe is not None:
+            self._launch_update()
+            return
         if code == 0:
             self.append("ok", f"{title}: finished (success)")
             self.show_alert("ok", f"{title} complete", ok_text)
@@ -425,6 +455,77 @@ class App:
         self.run(lambda: restore(self.backend, client=self.client, log=self.log),
                  "Restore", "The previous record is back in place.")
 
+    # --- updates -----------------------------------------------------------
+    def check_for_update(self) -> None:
+        """Look for a newer release in the background; never blocks the window."""
+        def probe() -> None:
+            try:
+                release, error = updater.check_latest(), None
+            except updater.UpdateError as exc:
+                release, error = None, str(exc)
+            self.events.put(("update", release, error))
+
+        threading.Thread(target=probe, daemon=True).start()
+
+    def _apply_update(self, release: Optional[updater.Release], error: Optional[str]) -> None:
+        if error:
+            self.append("info", error)
+            return
+        if release is None:
+            self.append("info", f"You are on the latest version (v{__version__}).")
+            return
+        self.release = release
+        self.append("ok", f"New version available: v{release.version}")
+        self.update_title.configure(text=f"Update available — v{release.version}")
+        self.update_text.configure(text=f"You have v{__version__}. Download and install the new version.")
+        self.update_card.pack(fill="x", pady=(self.style.px(14), 0))
+
+    def on_update(self) -> None:
+        release = self.release
+        if release is None or self.busy:
+            return
+        if not updater.can_self_update():
+            webbrowser.open(f"https://github.com/{updater.REPO}/releases/latest")
+            self.append("info", "Opened the releases page (automatic install needs the packaged exe).")
+            return
+        if not confirm(
+            self.style, self.root, f"Update to v{release.version}?",
+            "The new version is downloaded and verified, then the app restarts.",
+            "Update",
+        ):
+            return
+
+        def job() -> int:
+            self.log("info", f"Downloading v{release.version}…")
+            last = [-1]
+
+            def progress(done: int, total: int) -> None:
+                if total:
+                    pct = done * 100 // total
+                    if pct // 10 != last[0]:
+                        last[0] = pct // 10
+                        self.log("info", f"Downloaded {pct}%")
+
+            try:
+                self._ready_exe = updater.download(release, progress=progress)
+            except updater.UpdateError as exc:
+                self.log("error", str(exc))
+                return 1
+            self.log("ok", "Download verified. Restarting to install…")
+            return 0
+
+        self.run(job, "Update", "Installing the new version…")
+
+    def _launch_update(self) -> None:
+        exe, self._ready_exe = self._ready_exe, None
+        try:
+            updater.install(exe)
+        except updater.UpdateError as exc:
+            self.append("error", str(exc))
+            self.show_alert("error", "Update failed", str(exc))
+            return
+        self.root.destroy()
+
     def on_open(self) -> None:
         try:
             folder = default_backup_dir()
@@ -434,6 +535,17 @@ class App:
                 self.append("info", f"Backups folder: {folder}")
         except OSError as exc:
             self.append("error", f"Cannot open the backups folder: {exc}")
+
+
+def set_window_icon(root: tk.Tk) -> None:
+    """Use the bundled app icon for the title bar / taskbar (best effort)."""
+    base = getattr(sys, "_MEIPASS", None)
+    icon = (Path(base) if base else Path(__file__).resolve().parent.parent / "assets") / "icon.ico"
+    try:
+        if sys.platform == "win32" and icon.exists():
+            root.iconbitmap(default=str(icon))
+    except tk.TclError:
+        pass
 
 
 def _enable_dpi_awareness() -> None:
