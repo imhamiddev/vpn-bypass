@@ -188,7 +188,9 @@ def test_keyboard_scrolling(root, record):
     _pump(root, 20)
     app._scroll_by(1e6)
     _pump(root)
-    assert app.canvas.yview()[1] == pytest.approx(1.0, abs=0.01)
+    info = (app.canvas.cget("scrollregion"), app.canvas.winfo_height(), app.canvas.yview(),
+            app._scroll_goal, app._scrolling)
+    assert app.canvas.yview()[1] == pytest.approx(1.0, abs=0.01), info
     app._scroll_by(-1e6)
     _pump(root)
     assert app.canvas.yview()[0] == 0.0

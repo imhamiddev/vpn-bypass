@@ -93,7 +93,7 @@ class App:
         st = self.style
         outer = self._frame(self.root)
         outer.pack(fill="both", expand=True)
-        self.canvas = tk.Canvas(outer, highlightthickness=0, bd=0, yscrollincrement=st.px(24))
+        self.canvas = tk.Canvas(outer, highlightthickness=0, bd=0)
         st.track(self.canvas, bg="background")
         self.vscroll = Scrollbar(outer, st, self.canvas, surface="background")
         self.vscroll.pack(side="right", fill="y", padx=(0, st.px(2)))
